@@ -1,6 +1,12 @@
 #include <Arduino.h>
 #include <GxEPD2_BW.h>
 #include <SPI.h>
+#include <Wire.h>
+#include <esp_sleep.h>
+#include "driver/rtc_io.h"
+
+#define XPOWERS_CHIP_AXP2101
+#include <XPowersLib.h>
 
 #include <Fonts/FreeSans9pt7b.h>
 #include <Fonts/FreeSans12pt7b.h>
@@ -22,6 +28,13 @@ static constexpr int EPD_BUSY_PIN = 3;
 static constexpr int BTN_UP_PIN   = 4;  // active low
 static constexpr int BTN_FUNC_PIN = 5;  // active low
 static constexpr int BTN_DOWN_PIN = 6;  // active low
+
+static constexpr int PMU_SDA_PIN  = 41;
+static constexpr int PMU_SCL_PIN  = 42;
+static constexpr uint32_t kPwrPollMs = 120;
+
+XPowersPMU gPmu;
+bool gPmuReady = false;
 
 static constexpr int kWidth  = 800;
 static constexpr int kHeight = 480;
@@ -259,6 +272,68 @@ void draw_splash_screen() {
   draw_text_centered("one thing at a time", 378, &FreeSans12pt7b, GxEPD_BLACK);
 }
 
+void draw_sleep_screen() {
+  // Completely blank screen: clear to white before hibernating the panel.
+  display.fillScreen(GxEPD_WHITE);
+}
+
+// ---------------------------------------------------------------------------
+// AXP2101 PMIC (PWR button lives on the PMU, not on a GPIO)
+// ---------------------------------------------------------------------------
+bool init_pmu() {
+  if (!gPmu.begin(Wire, AXP2101_SLAVE_ADDRESS, PMU_SDA_PIN, PMU_SCL_PIN)) {
+    Serial.println("PMU init failed");
+    return false;
+  }
+  gPmu.disableIRQ(XPOWERS_AXP2101_ALL_IRQ);
+  gPmu.clearIrqStatus();
+  gPmu.enableIRQ(XPOWERS_AXP2101_PKEY_SHORT_IRQ |
+                 XPOWERS_AXP2101_PKEY_LONG_IRQ);
+  gPmu.getIrqStatus();
+  gPmu.clearIrqStatus();
+  Serial.println("PMU ready");
+  return true;
+}
+
+// Returns true once when the PWR key (short or long press) was pressed.
+bool pwr_button_pressed() {
+  if (!gPmuReady) return false;
+  gPmu.getIrqStatus();
+  bool pressed =
+      gPmu.isPekeyShortPressIrq() || gPmu.isPekeyLongPressIrq();
+  if (pressed) {
+    gPmu.clearIrqStatus();
+  }
+  return pressed;
+}
+
+void configure_wake_pin(int pin) {
+  rtc_gpio_init((gpio_num_t)pin);
+  rtc_gpio_set_direction((gpio_num_t)pin, RTC_GPIO_MODE_INPUT_ONLY);
+  rtc_gpio_pullup_en((gpio_num_t)pin);
+  rtc_gpio_pulldown_dis((gpio_num_t)pin);
+}
+
+void enter_sleep() {
+  Serial.println("Sleeping...");
+
+  display.setFullWindow();
+  display.firstPage();
+  do {
+    draw_sleep_screen();
+  } while (display.nextPage());
+  display.hibernate();
+
+  configure_wake_pin(BTN_UP_PIN);
+  configure_wake_pin(BTN_FUNC_PIN);
+  configure_wake_pin(BTN_DOWN_PIN);
+  const uint64_t wakeMask = (1ULL << BTN_UP_PIN) | (1ULL << BTN_FUNC_PIN) |
+                            (1ULL << BTN_DOWN_PIN);
+  esp_sleep_enable_ext1_wakeup(wakeMask, ESP_EXT1_WAKEUP_ALL_LOW);
+  delay(50);
+  esp_deep_sleep_start();
+}
+
 // ---------------------------------------------------------------------------
 // Day view
 // ---------------------------------------------------------------------------
@@ -479,6 +554,8 @@ void setup() {
   delay(300);
   Serial.println("ForgetMeNot starting...");
 
+  gPmuReady = init_pmu();
+
   init_button(gBtnUp, BTN_UP_PIN);
   init_button(gBtnFunc, BTN_FUNC_PIN);
   init_button(gBtnDown, BTN_DOWN_PIN);
@@ -507,8 +584,17 @@ void loop() {
   bool funcDown = false;
   bool funcLong = false;
   uint32_t funcDownMs = 0;
+  uint32_t lastPwrPollMs = 0;
 
   while (true) {
+    uint32_t nowMs = millis();
+    if (gPmuReady && (nowMs - lastPwrPollMs) >= kPwrPollMs) {
+      lastPwrPollMs = nowMs;
+      if (pwr_button_pressed()) {
+        enter_sleep();
+      }
+    }
+
     int eUp = poll_button(gBtnUp);
     int eDown = poll_button(gBtnDown);
     int eFunc = poll_button(gBtnFunc);
